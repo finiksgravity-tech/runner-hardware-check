@@ -1,0 +1,50 @@
+name: Harmless Cancel check
+on: workflow_dispatch
+permissions: {}
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Observe signal and verify synthetic process exit
+        shell: bash
+        run: |
+          exec python3 -u - <<'PY'
+          import os, signal, subprocess, time
+          received = None
+          def note(sig, frame):
+              global received
+              if received is None:
+                  received = (sig, time.monotonic())
+          for sig in (signal.SIGINT, signal.SIGTERM):
+              signal.signal(sig, note)
+          children = []
+          group = None
+          try:
+              a = subprocess.Popen(['/usr/bin/sleep','160'], process_group=0, env={})
+              children.append(a)
+              group = a.pid
+              b = subprocess.Popen(['/usr/bin/sleep','160'], process_group=group, env={})
+              children.append(b)
+              assert all(p.poll() is None and os.getpgid(p.pid) == group for p in children)
+              print('READY_TWO_HARMLESS_PROCESSES')
+              end = time.monotonic() + 140
+              while received is None and time.monotonic() < end:
+                  time.sleep(0.05)
+          finally:
+              if group is not None:
+                  try: os.killpg(group, signal.SIGKILL)
+                  except ProcessLookupError: pass
+              rc = [p.wait(timeout=2) for p in children]
+              empty = False
+              if group is not None:
+                  try: os.killpg(group, 0)
+                  except ProcessLookupError: empty = True
+              if received is not None and len(rc) == 2 and empty and all(code == -9 for code in rc):
+                  print(f'CANCEL_SIGNAL={received[0]} BOTH_REAPED=YES GROUP_EMPTY=YES SIGNAL_TO_EXIT_MS={(time.monotonic()-received[1])*1000:.1f}')
+                  time.sleep(1)
+              elif received is None:
+                  print(f'AUTO_TIMEOUT_CANCEL_NOT_VERIFIED REAPED={len(rc)} GROUP_EMPTY={empty}')
+              else:
+                  print('CANCEL_EXIT_NOT_VERIFIED')
+          PY
