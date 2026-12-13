@@ -1,0 +1,15 @@
+name: Runner hardware check
+on: workflow_dispatch
+permissions: {}
+jobs:
+  hardware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Measure available RAM and CPU only
+        shell: bash
+        run: |
+          set -eu
+          printf "CPU_LOGICAL=%s\n" "$(nproc)"
+          awk '/^MemTotal:|^MemAvailable:/ {print}' /proc/meminfo
+          awk '/^MemAvailable:/ {if ($2 >= 7340032) print "ADMISSION_7_GIB=PASS"; else print "ADMISSION_7_GIB=HOLD"; found=1} END {if(!found) exit 2}' /proc/meminfo
