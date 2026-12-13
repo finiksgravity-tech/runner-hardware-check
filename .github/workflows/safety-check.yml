@@ -1,0 +1,143 @@
+name: Harmless safety check
+on: workflow_dispatch
+permissions: {}
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify isolation and supervisor disconnect
+        shell: bash
+        run: |
+          exec /usr/bin/python3 -u - <<'PY'
+          import ctypes as c, errno, os, platform, select, signal, socket, struct, tempfile, time
+          from pathlib import Path
+          assert platform.machine() == 'x86_64'
+          libc = c.CDLL(None, use_errno=True)
+          sec = c.CDLL('libseccomp.so.2', use_errno=True)
+          sec.seccomp_init.argtypes = [c.c_uint32]
+          sec.seccomp_init.restype = c.c_void_p
+          sec.seccomp_rule_add.argtypes = [c.c_void_p, c.c_uint32, c.c_int, c.c_uint]
+          sec.seccomp_load.argtypes = [c.c_void_p]
+          sec.seccomp_release.argtypes = [c.c_void_p]
+          sec.seccomp_syscall_resolve_name.argtypes = [c.c_char_p]
+          def checked(n):
+              if n < 0:
+                  raise OSError(c.get_errno(), 'native isolation unavailable')
+              return n
+          def restrict(allowed):
+              rights = 1 << 2
+              attr = c.create_string_buffer(struct.pack('=Q', rights))
+              fd = checked(libc.syscall(444, c.byref(attr), 8, 0))
+              try:
+                  path_fd = os.open(allowed, os.O_PATH | os.O_CLOEXEC)
+                  try:
+                      rule = c.create_string_buffer(struct.pack('=Qi', rights, path_fd))
+                      checked(libc.syscall(445, fd, 1, c.byref(rule), 0))
+                  finally:
+                      os.close(path_fd)
+                  checked(libc.prctl(38, 1, 0, 0, 0))
+                  checked(libc.syscall(446, fd, 0))
+              finally:
+                  os.close(fd)
+              ctx = sec.seccomp_init(0x7fff0000)
+              assert ctx
+              try:
+                  for call in (b'socket', b'socketpair'):
+                      number = sec.seccomp_syscall_resolve_name(call)
+                      assert number >= 0
+                      assert sec.seccomp_rule_add(ctx, 0x00050000 | errno.EPERM, number, 0) == 0
+                  assert sec.seccomp_load(ctx) == 0
+              finally:
+                  sec.seccomp_release(ctx)
+          def denied(action):
+              try:
+                  action()
+              except OSError as err:
+                  assert err.errno in (errno.EACCES, errno.EPERM), err.errno
+              else:
+                  raise AssertionError('operation was not denied')
+          def check_socket(family):
+              with socket.socket(family, socket.SOCK_STREAM):
+                  pass
+          def observe(pid, budget=3):
+              end = time.monotonic() + budget
+              while time.monotonic() < end:
+                  ended, status = os.waitpid(pid, os.WNOHANG)
+                  if ended:
+                      return status
+                  time.sleep(0.01)
+              os.kill(pid, signal.SIGKILL)
+              os.waitpid(pid, 0)
+              raise AssertionError('shutdown deadline missed')
+          def trial(allowed, out, scenario):
+              cr, cw = os.pipe()
+              rr, rw = os.pipe()
+              pid = os.fork()
+              if pid == 0:
+                  os.close(cw)
+                  os.close(rr)
+                  try:
+                      os.environ.clear()
+                      restrict(allowed)
+                      assert (allowed / 'inside').read_bytes() == b'inside-fixture'
+                      denied(out.read_bytes)
+                      for family in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX):
+                          denied(lambda: check_socket(family))
+                      denied(lambda: socket.socketpair())
+                      os.write(rw, b'R')
+                      ready = select.select([cr], [], [], 0.6)[0]
+                      if ready and os.read(cr, 1) == b'':
+                          os._exit(20)
+                      if not ready:
+                          os._exit(21)
+                  except BaseException as ex:
+                      print('FIXTURE_FAILURE', type(ex).__name__, str(ex), flush=True)
+                  os._exit(99)
+              os.close(cr)
+              os.close(rw)
+              reaped = False
+              try:
+                  assert select.select([rr], [], [], 3)[0] and os.read(rr, 1) == b'R'
+                  stamp = time.monotonic()
+                  if scenario == 'eof':
+                      os.close(cw)
+                      cw = None
+                  status = observe(pid)
+                  reaped = True
+                  assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == (20 if scenario == 'eof' else 21)
+                  try:
+                      os.kill(pid, 0)
+                  except ProcessLookupError:
+                      pass
+                  else:
+                      raise AssertionError('worker still present')
+                  print(f'FIXTURE_PASS scenario={scenario} WORKER_REAPED=YES elapsed_ms={(time.monotonic()-stamp)*1000:.1f}')
+              finally:
+                  if cw is not None:
+                      os.close(cw)
+                  os.close(rr)
+                  if not reaped:
+                      try:
+                          os.kill(pid, signal.SIGKILL)
+                          os.waitpid(pid, 0)
+                      except (ChildProcessError, ProcessLookupError):
+                          pass
+          with tempfile.TemporaryDirectory() as td:
+              base = Path(td)
+              allowed = base / 'allowed'
+              allowed.mkdir()
+              (allowed / 'inside').write_bytes(b'inside-fixture')
+              out = base / 'outside'
+              out.write_bytes(b'outside-fixture')
+              assert out.read_bytes() == b'outside-fixture'
+              for family in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX):
+                  check_socket(family)
+              a, b = socket.socketpair()
+              a.close()
+              b.close()
+              print('POSITIVE_CONTROLS=PASS')
+              trial(allowed, out, 'eof')
+              trial(allowed, out, 'silence')
+              print('FIXTURE_RESULT=PASS NO_MODEL=YES NO_EXTERNAL_CONNECTION=YES')
+          PY
