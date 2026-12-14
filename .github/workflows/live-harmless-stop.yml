@@ -1,0 +1,125 @@
+name: Live harmless Stop check
+on: workflow_dispatch
+permissions: {}
+concurrency:
+  group: live-harmless-stop-check
+  cancel-in-progress: false
+jobs:
+  control:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1 && github.run_number == 1 && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Observe live status and prove harmless worker exit
+        shell: bash
+        run: |
+          set -eu
+          script=$(mktemp)
+          cat > "$script" <<'PY'
+          import datetime as dt, json, os, re, select, signal, subprocess, sys, time
+          from email.utils import parsedate_to_datetime
+          def log(**row):
+              print(json.dumps(row,sort_keys=True),flush=True)
+          def worker():
+              child=subprocess.Popen(['/bin/sleep','110'])
+              def stop(*_):
+                  child.terminate()
+                  child.wait(timeout=1)
+                  raise SystemExit(0)
+              signal.signal(signal.SIGTERM,stop)
+              print(child.pid,flush=True)
+              time.sleep(110)
+              stop()
+          if sys.argv[1:]==['worker']:
+              worker()
+          repo=os.environ['GITHUB_REPOSITORY']
+          runid=os.environ['GITHUB_RUN_ID']
+          sha=os.environ['GITHUB_SHA']
+          assert re.fullmatch(r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+',repo)
+          assert re.fullmatch(r'[1-9][0-9]{0,20}',runid)
+          assert re.fullmatch(r'[0-9a-f]{40}',sha)
+          owner=repo.split('/')[0]
+          expected={'id':int(runid),'run_attempt':1,'run_number':1,'head_sha':sha,'event':'workflow_dispatch','path':'.github/workflows/live-harmless-stop.yml'}
+          url='https://api.github.com/repos/'+repo+'/actions/runs/'+runid
+          stopped=0
+          def signal_seen(n,_):
+              global stopped
+              if not stopped: stopped=n
+          signal.signal(signal.SIGINT,signal_seen)
+          signal.signal(signal.SIGTERM,signal_seen)
+          def poll():
+              try:
+                  got=subprocess.run(['/usr/bin/curl','-q','--silent','--show-error','--include','--http1.1','--proto','=https','--noproxy','*','--max-time','1.25','--max-filesize','131072','-H','Accept: application/vnd.github+json','-H','Cache-Control: no-cache','-H','User-Agent: harmless-stop-probe',url],capture_output=True,timeout=1.6)
+                  if got.returncode: return 'unavailable'
+                  head,sep,body=got.stdout.partition(b'\r\n\r\n')
+                  lines=head.decode('ascii').split('\r\n')
+                  if not sep or not lines[0].startswith('HTTP/1.1 200'): return 'unavailable'
+                  headers=dict((k.lower(),v.strip()) for k,v in (l.split(':',1) for l in lines[1:]))
+                  date=parsedate_to_datetime(headers['date'])
+                  age=(dt.datetime.now(dt.timezone.utc)-date).total_seconds()
+                  if not -2<=age<=4 or not 0<=int(headers.get('age','0'))<=2: return 'stale'
+                  run=json.loads(body)
+                  if any(type(run.get(k)) is not type(v) or run[k]!=v for k,v in expected.items()): return 'wrong_identity'
+                  if run['repository']['full_name'].lower()!=repo.lower(): return 'wrong_identity'
+                  if run['actor']['login'].lower()!=owner.lower() or run['triggering_actor']['login'].lower()!=owner.lower(): return 'wrong_identity'
+                  if run['status']=='in_progress' and run.get('conclusion') is None: return 'fresh'
+                  return 'not_running'
+              except (OSError,ValueError,TypeError,AttributeError,KeyError,subprocess.TimeoutExpired): return 'unavailable'
+          def end_group(p):
+              begin=time.monotonic()
+              try: os.killpg(p.pid,signal.SIGTERM)
+              except ProcessLookupError: pass
+              try: p.wait(timeout=1.4)
+              except subprocess.TimeoutExpired:
+                  os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=1)
+              empty=False
+              try: os.killpg(p.pid,0)
+              except ProcessLookupError: empty=True
+              return empty,round((time.monotonic()-begin)*1000,1)
+          def trial(phase):
+              state=poll()
+              if stopped or state!='fresh':
+                  log(event='denied_before_start',phase=phase,status=state,signal=stopped)
+                  return False
+              last=time.monotonic()
+              cap=last+(12 if phase=='loss' else 78)
+              p=subprocess.Popen([sys.executable,__file__,'worker'],start_new_session=True,stdout=subprocess.PIPE,text=True)
+              why='setup_failure';lost_at=None
+              try:
+                  if select.select([p.stdout],[],[],1)[0]:
+                      child=int(p.stdout.readline())
+                      if os.getpgid(child)!=p.pid or p.poll() is not None: raise RuntimeError('group setup')
+                      log(event='worker_ready',phase=phase,run_id=runid)
+                      if phase=='loss':
+                          lost_at=last
+                          log(event='deliberate_status_reader_cut',phase=phase)
+                      while True:
+                          now=time.monotonic()
+                          if stopped: why='github_signal';break
+                          if now>=cap: why='deadline';break
+                          if now-last>=4.0: why='status_loss';break
+                          if phase=='owner':
+                              if now-last>=1.8:
+                                  state=poll()
+                                  if stopped: why='github_signal';break
+                                  if state=='fresh' and time.monotonic()-last<4.0: last=time.monotonic()
+                                  elif state=='not_running': why='github_status_stop';break
+                                  else:
+                                      lost_at=last;why='status_loss';break
+                          time.sleep(.025)
+              finally:
+                  empty,reap=end_group(p)
+                  p.stdout.close()
+                  lost_ms=None if lost_at is None else round((time.monotonic()-lost_at)*1000,1)
+                  log(event='exit_proof',phase=phase,reason=why,group_empty=empty,supervisor_signal=stopped,reap_ms=reap,from_last_good_status_ms=lost_ms)
+              if phase=='loss': return empty and why=='status_loss' and lost_ms is not None and lost_ms<=5000
+              return empty and why in ('github_signal','github_status_stop') and reap<=2000
+          ok_loss=trial('loss')
+          if not ok_loss:
+              log(event='hold',reason='loss_test_failed_or_inconclusive')
+              raise SystemExit(1)
+          ready=trial('owner')
+          log(event='fixture_result',owner_stop_observed=ready,loss_confirmed=ok_loss,model_loaded=False)
+          raise SystemExit(0 if ready else 1)
+          PY
+          exec python3 -IB "$script"
