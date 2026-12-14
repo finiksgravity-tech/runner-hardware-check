@@ -1,0 +1,47 @@
+name: Pinned public runtime check
+on: workflow_dispatch
+permissions: {}
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify the official runtime and initialize its CPU backend without weights
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          cd "$tmp"
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 50 --max-filesize 23835471 -o runtime.tgz 'https://github.com/ggml-org/llama.cpp/releases/download/b13097/llama-b13097-bin-ubuntu-x64.tar.gz'
+          test "$(stat -c %s runtime.tgz)" = 23835471
+          printf '%s  %s\n' 9bdb179e186723024e6f5f3fc4a43218378c08abdb06bb7b244d52f13019ab4d runtime.tgz | sha256sum --check
+          tar --extract --gzip --file runtime.tgz --no-same-owner --no-same-permissions
+          test -z "$(find llama-b13097 -iname '*.gguf' -print -quit)"
+          printf 'synthetic-runtime-marker\n' > fixture.txt
+          cat > probe.c <<'C'
+          #include <dlfcn.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <stddef.h>
+          int main(int argc, char **argv) {
+              if (argc != 4) return 1;
+              FILE *input = fopen(argv[3], "r");
+              char marker[64];
+              if (!input || !fgets(marker, sizeof marker, input) ||
+                  strcmp(marker, "synthetic-runtime-marker\n")) return 2;
+              fclose(input);
+              void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+              if (!lib) { fputs(dlerror(), stderr); return 3; }
+              void (*init)(void) = dlsym(lib, "llama_backend_init");
+              void *(*load)(const char *) = dlsym(lib, "ggml_backend_load");
+              size_t (*count)(void) = dlsym(lib, "ggml_backend_reg_count");
+              if (!init || !load || !count) return 4;
+              init();
+              if (!load(argv[2]) || count() == 0) return 5;
+              puts("PINNED_RUNTIME_LOADED=YES CPU_BACKEND_READY=YES SYNTHETIC_INPUT=YES MODEL_LOADED=NO");
+              return 0;
+          }
+          C
+          cc -O2 -Wall -Wextra -o probe probe.c -ldl
+          env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/timeout 12 ./probe "$tmp/llama-b13097/libllama.so.1" "$tmp/llama-b13097/libggml-cpu-x64.so" fixture.txt
