@@ -1,0 +1,99 @@
+name: One-shot dummy worker control check
+on: workflow_dispatch
+permissions: {}
+concurrency:
+  group: dummy-worker-single-check
+  cancel-in-progress: false
+jobs:
+  control:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1 && github.run_number == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify one-shot reservation and loopback stop for a harmless process tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture=$(mktemp)
+          trap 'rm -f "$fixture"' EXIT
+          cat > "$fixture" <<'PYTHON'
+          import os, select, signal, socket, sqlite3, subprocess, sys, tempfile, time
+          from pathlib import Path
+
+          def reserve(db, ticket):
+              with sqlite3.connect(db) as c:
+                  return c.execute('INSERT OR IGNORE INTO used VALUES (?)',(ticket,)).rowcount == 1
+
+          if len(sys.argv)>1 and sys.argv[1]=='reserve':
+              raise SystemExit(0 if reserve(sys.argv[2],sys.argv[3]) else 11)
+          if len(sys.argv)>1 and sys.argv[1]=='worker':
+              child=subprocess.Popen(['/bin/sleep','20'])
+              def stop(*_):
+                  child.terminate()
+                  child.wait(timeout=1)
+                  raise SystemExit(0)
+              signal.signal(signal.SIGTERM,stop)
+              print(child.pid,flush=True)
+              time.sleep(20)
+              stop()
+
+          host='127.0.0.1'
+          def trial(mode):
+              with socket.socket() as listener:
+                  listener.bind((host,0))
+                  listener.listen(1)
+                  with socket.create_connection(listener.getsockname(),timeout=1) as controller:
+                      with listener.accept()[0] as link:
+                          controller.sendall(b'FIXTURE-ALLOW')
+                          data=link.recv(64)
+                          assert data==b'FIXTURE-ALLOW'
+                          expiry=time.monotonic()+1.3
+                          p=subprocess.Popen([sys.executable,__file__,'worker'],start_new_session=True,stdout=subprocess.PIPE,text=True)
+                          try:
+                              assert select.select([p.stdout],[],[],1)[0], 'worker failed to start'
+                              pid=int(p.stdout.readline())
+                              assert os.getpgid(pid)==p.pid and p.poll() is None
+                              first=time.monotonic()
+                              if mode=='disconnect':
+                                  controller.shutdown(socket.SHUT_RDWR)
+                              elif mode=='expiry':
+                                  controller.sendall(b'H')
+                              last=first
+                              while True:
+                                  now=time.monotonic()
+                                  if now>=expiry: reason='expiry'; break
+                                  if mode!='expiry' and now-last>=0.35: reason='silence'; break
+                                  if select.select([link],[],[],0.03)[0]:
+                                      b=link.recv(16)
+                                      if b==b'': reason='disconnect'; break
+                                      assert b==b'H'; last=time.monotonic()
+                                  if mode=='expiry':
+                                      controller.sendall(b'H')
+                              signal_time=time.monotonic()
+                              os.killpg(p.pid,signal.SIGTERM)
+                              assert p.wait(timeout=2)==0
+                              try:os.killpg(p.pid,0)
+                              except ProcessLookupError: pass
+                              else:raise AssertionError('worker group not empty')
+                              assert reason==mode, (mode,reason)
+                              elapsed=int((time.monotonic()-first)*1000)
+                              assert elapsed<=({'disconnect':1000,'silence':1200,'expiry':2250}[mode])
+                              print(f'{mode.upper()}_PASS ELAPSED_MS={elapsed} REAP_MS={int((time.monotonic()-signal_time)*1000)} GROUP_EMPTY=YES',flush=True)
+                          finally:
+                              try:os.killpg(p.pid,signal.SIGKILL)
+                              except ProcessLookupError:pass
+                              p.wait(timeout=2)
+                              p.stdout.close()
+          with tempfile.TemporaryDirectory() as d:
+              db=str(Path(d)/'tickets.sqlite')
+              with sqlite3.connect(db) as con:
+                  con.execute('CREATE TABLE used(id TEXT PRIMARY KEY)')
+              cmd=[sys.executable,__file__,'reserve',db,'synthetic-ticket']
+              a=subprocess.Popen(cmd); b=subprocess.Popen(cmd)
+              assert sorted([a.wait(timeout=5),b.wait(timeout=5)])==[0,11]
+              assert subprocess.run(cmd,timeout=5).returncode==11
+              print('DUPLICATE_AND_RESTART_REPLAY_DENIED',flush=True)
+          for scenario in ('disconnect','silence','expiry'):trial(scenario)
+          print('FIXTURE_PASS NO_MODEL=YES NO_SECRETS=YES CONTROLLER=LOOPBACK_ONLY',flush=True)
+          PYTHON
+          python3 -I "$fixture"
