@@ -1,0 +1,86 @@
+name: Private Stop to harmless worker
+on: workflow_dispatch
+permissions: {}
+concurrency:
+  group: fi-one-shot-google-relay
+  cancel-in-progress: false
+jobs:
+  control:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1 && github.run_number == 1 && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Observe signed synthetic status and reap one harmless worker
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import crypto from 'node:crypto';
+          import {spawn} from 'node:child_process';
+          import {once} from 'node:events';
+          const relay='https://script.google.com/macros/s/AKfycby-fQeYxpVUm4VfPrdWb0YIdgIs4Z6Ks4ha5VG30OlZMY2wygQXPmj4FzmGGphQzH1j/exec';
+          const run='45a7fd757ededb754d16e10c2ab7833f';
+          const pem=`-----BEGIN PUBLIC KEY-----
+          MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmFXf4Zp+2g2vKOBBIoN6
+          c+rfPuGJjNLBy9/KCJsQKoG0lnCu5VzQVLwbl9lynNXd6T2uZpN+eS3AdvJPXjNv
+          hOBEMFQgVdpAWHAPRp/xw9pOuZzyuaWfWDt4uN5aKRAylrag3m2qG4g7EFApFzpy
+          4XOR2W2EApitt9hyZLMvOqJUqTdF8H7mExems/GP0nkvPPcQ8bpyY6wWjZx+CUR8
+          FD8pu3o5np/e9rwb68Lf4FzFpK9Y7kRV/EkRGk9/ZTA3ndhJErd0NmJ0ziHif49A
+          i7B8NilHjAGcKTJEh/GdgWza9k/Z/9liHXB0eE38pd5+kBJQh3VWEYX78ZC+aqhw
+          LwIDAQAB
+          -----END PUBLIC KEY-----`;
+          const pause=ms=>new Promise(r=>setTimeout(r,ms));
+          const log=(event,data={})=>console.log(JSON.stringify({event,...data}));
+          let generation=0, signal=null;
+          for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>{signal=s});
+          async function status(budget=1700) {
+            const nonce=crypto.randomBytes(32).toString('hex'),sent=Date.now();
+            const check=new URL(relay);check.searchParams.set('run',run);check.searchParams.set('nonce',nonce);
+            const abort=AbortSignal.timeout(budget);
+            try {
+              let r=await fetch(check,{redirect:'manual',signal:abort,cache:'no-store'});
+              if([301,302,303,307,308].includes(r.status)){
+                const u=new URL(r.headers.get('location')??'');
+                if(u.protocol!=='https:'||u.hostname!=='script.googleusercontent.com'||u.username||u.password||u.port||u.pathname!=='/macros/echo')return {kind:'redirect'};
+                r=await fetch(u,{redirect:'error',signal:abort,cache:'no-store'});
+              }
+              if(!r.ok||!r.headers.get('content-type')?.includes('application/json'))return {kind:'http',http:r.status};
+              const reader=r.body.getReader(), chunks=[];let total=0;
+              for(;;){const {value,done}=await reader.read();if(done)break;total+=value.length;if(total>1500){await reader.cancel();return {kind:'oversize'};}chunks.push(value);}
+              const o=JSON.parse(Buffer.concat(chunks).toString('utf8')), now=Date.now();
+              if(o.hold===true)return {kind:'relay_hold'};
+              if(typeof o.payload!=='string'||o.payload.length>512||typeof o.signature!=='string'||!(/^[A-Za-z0-9+/]{342}==$/).test(o.signature))return {kind:'format'};
+              if(!crypto.verify('sha256',Buffer.from(o.payload),pem,Buffer.from(o.signature,'base64')))return {kind:'signature'};
+              const v=JSON.parse(o.payload);
+              if(!Array.isArray(v)||v.length!==7)return {kind:'format'};
+              const [domain,rid,n,g,state,issued,until]=v;
+              if(domain!=='FI-GOOGLE-DUMMY-STATUS-1'||rid!==run||n!==nonce||!Number.isSafeInteger(g)||g<generation||
+               !Number.isSafeInteger(issued)||!Number.isSafeInteger(until)||issued<sent-1000||issued>now+1000||
+               until<=now||until-issued>2500||until<=issued||!['READY','STOP'].includes(state))return {kind:'freshness_or_binding'};
+              generation=g;return {kind:state};
+            }catch(e){return {kind:e.name==='TimeoutError'||e.name==='AbortError'?'timeout':'transport'};}
+          }
+          let first;
+          for(let i=0;i<3&&!signal;i++){first=await status();log('startup_status',first);if(first.kind==='READY'||first.kind==='STOP')break;await pause(250);}
+          if(signal||first?.kind!=='READY'){log('never_started',{reason:first?.kind??'cancelled'});process.exit(1);}
+          const worker=spawn('/bin/sleep',['90'],{stdio:'ignore',detached:true});
+          const finished=once(worker,'exit');let reason='deadline', last=Date.now();
+          try{
+            await once(worker,'spawn');log('dummy_ready');
+            const started=Date.now();
+            while(Date.now()-started<70000){
+              if(signal){reason='native_cancel';break;}
+              const res=await status(Math.min(1700,Math.max(1,4000-(Date.now()-last))));
+              if(res.kind==='STOP'){reason='google_signed_stop';break;}
+              if(res.kind==='READY'&&Date.now()-last<4000){last=Date.now();await pause(800);}
+              else if(['signature','freshness_or_binding','format','redirect'].includes(res.kind)||Date.now()-last>=4000){reason='status_lost';break;}
+              else await pause(150);
+            }
+          }finally{
+            const before=Date.now();try{process.kill(-worker.pid,'SIGTERM');}catch(e){if(e.code!=='ESRCH')throw e;}
+            await Promise.race([finished,pause(1000).then(()=>{try{process.kill(-worker.pid,'SIGKILL');}catch(e){if(e.code!=='ESRCH')throw e;}})]);
+            await Promise.race([finished,pause(1000).then(()=>{throw Error('dummy did not exit');})]);
+            let empty=false;try{process.kill(-worker.pid,0);}catch(e){if(e.code==='ESRCH')empty=true;else throw e;}
+            log('exit_proof',{reason,group_empty:empty,reap_ms:Date.now()-before,model_loaded:false});
+            if(!empty||reason!=='google_signed_stop')process.exitCode=1;
+          }
+          JS
