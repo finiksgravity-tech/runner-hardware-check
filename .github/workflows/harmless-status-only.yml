@@ -1,0 +1,70 @@
+name: Connection-only GitHub status check
+on: workflow_dispatch
+permissions: {}
+concurrency:
+  group: harmless-status-only
+  cancel-in-progress: false
+jobs:
+  control:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1 && github.run_number == 1 && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Diagnose status connection without a worker
+        shell: bash
+        run: |
+          set -eu
+          script=$(mktemp)
+          cat > "$script" <<'PY'
+          import datetime as dt, json, os, re, select, signal, subprocess, sys, time
+          from email.utils import parsedate_to_datetime
+          def log(**row):
+              print(json.dumps(row,sort_keys=True),flush=True)
+          repo=os.environ['GITHUB_REPOSITORY']
+          runid=os.environ['GITHUB_RUN_ID']
+          sha=os.environ['GITHUB_SHA']
+          assert re.fullmatch(r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+',repo)
+          assert re.fullmatch(r'[1-9][0-9]{0,20}',runid)
+          assert re.fullmatch(r'[0-9a-f]{40}',sha)
+          owner=repo.split('/')[0]
+          expected={'id':int(runid),'run_attempt':1,'run_number':1,'head_sha':sha,'event':'workflow_dispatch','path':'.github/workflows/harmless-status-only.yml'}
+          url='https://api.github.com/repos/'+repo+'/actions/runs/'+runid
+          def diagnostic(kind, **extra):
+              log(event='status_diagnostic', kind=kind, **extra)
+              return 'unavailable'
+          def poll(max_time, budget):
+              try:
+                  got=subprocess.run(['/usr/bin/curl','-q','--silent','--show-error','--include','--http1.1','--proto','=https','--noproxy','*','--max-time',str(max_time),'--max-filesize','131072','-H','Accept: application/vnd.github+json','-H','Cache-Control: no-cache','-H','User-Agent: harmless-stop-probe',url],capture_output=True,timeout=budget)
+                  if got.returncode:
+                      labels={5:'proxy_resolution',6:'dns',7:'connect',28:'curl_timeout',35:'tls_handshake',60:'tls_certificate',63:'response_too_large'}
+                      return diagnostic(labels.get(got.returncode,'curl_error'), code=got.returncode)
+                  head,sep,body=got.stdout.partition(b'\r\n\r\n')
+                  lines=head.decode('ascii').split('\r\n')
+                  if not sep: return diagnostic('missing_header_boundary')
+                  line=re.fullmatch(r'HTTP/\S+ ([1-5][0-9][0-9])(?: .*)?',lines[0])
+                  if not line: return diagnostic('invalid_http_status')
+                  if line[1]!='200': return diagnostic('http_error', code=int(line[1]))
+                  headers=dict((k.lower(),v.strip()) for k,v in (l.split(':',1) for l in lines[1:]))
+                  if 'date' not in headers: return diagnostic('missing_date')
+                  try: date=parsedate_to_datetime(headers['date'])
+                  except (ValueError,TypeError,OverflowError): return diagnostic('invalid_date')
+                  if date.tzinfo is None: return diagnostic('invalid_date')
+                  age=(dt.datetime.now(dt.timezone.utc)-date).total_seconds()
+                  if not -2<=age<=4 or not 0<=int(headers.get('age','0'))<=2: return 'stale'
+                  try: run=json.loads(body)
+                  except (UnicodeError,json.JSONDecodeError): return diagnostic('invalid_json')
+                  if not isinstance(run,dict): return diagnostic('invalid_body_shape')
+                  if any(type(run.get(k)) is not type(v) or run[k]!=v for k,v in expected.items()): return 'wrong_identity'
+                  if run['repository']['full_name'].lower()!=repo.lower(): return 'wrong_identity'
+                  if run['actor']['login'].lower()!=owner.lower() or run['triggering_actor']['login'].lower()!=owner.lower(): return 'wrong_identity'
+                  if run['status']=='in_progress' and run.get('conclusion') is None: return 'fresh'
+                  return 'not_running'
+              except subprocess.TimeoutExpired: return diagnostic('supervisor_request_timeout')
+              except (ValueError,TypeError,AttributeError,KeyError): return diagnostic('invalid_headers_or_missing_fields')
+              except OSError: return diagnostic('transport_os_error')
+          for name,curl_limit,supervisor_limit in [('original',1.25,1.6),('diagnostic_only',5,5.5)]:
+              begin=time.monotonic()
+              status=poll(curl_limit,supervisor_limit)
+              log(event='probe_result',profile=name,status=status,ms=round((time.monotonic()-begin)*1000),worker_started=False)
+          PY
+          exec python3 -IB "$script"
